@@ -80,11 +80,17 @@ class ClientTest {
     }
 
     /**
-     * Runs [block] with a client of a version-2 device and returns how many commands the device
-     * got. The device closes the connection on the first [drops] commands and answers the rest
-     * with its state.
+     * Runs [block] with a client of a version-2 device, made with [connectRetries] and
+     * [dropRetries], and returns how many commands the device got. The device closes the
+     * connection on the first [drops] commands and answers the rest with its state.
      */
-    private fun commandsReceived(factory: SocketFactory, drops: Int = 0, block: (MideaClient) -> Unit): Int {
+    private fun commandsReceived(
+        factory: SocketFactory,
+        drops: Int = 0,
+        connectRetries: Int = 1,
+        dropRetries: Int = 1,
+        block: (MideaClient) -> Unit,
+    ): Int {
         val received = AtomicInteger()
         ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { server ->
             thread(isDaemon = true) {
@@ -104,7 +110,12 @@ class ClientTest {
             val credentials = DeviceCredentials(
                 DiscoveredDevice(1, "127.0.0.1", server.localPort, 2, "ac", null),
             )
-            MideaClient(credentials, socketFactory = factory).use(block)
+            MideaClient(
+                credentials,
+                socketFactory = factory,
+                connectRetries = connectRetries,
+                dropRetries = dropRetries,
+            ).use(block)
         }
         return received.get()
     }
@@ -179,14 +190,54 @@ class ClientTest {
         assertEquals(2, factory.created)
     }
 
-    /** The display toggle is sent only once when its reply is lost. */
+    /** The display toggle is sent only once when its reply is lost, however many retries are allowed. */
     @Test
     fun toggleIsSentOnlyOnce() {
         val factory = CountingFactory()
-        val received = commandsReceived(factory, drops = 1) { client ->
+        val received = commandsReceived(factory, drops = 1, dropRetries = 2) { client ->
             assertFailsWith<IOException> { client.toggleDisplay() }
         }
         assertEquals(1, received)
         assertEquals(1, factory.created)
+    }
+
+    /** With two connection retries, a call recovers from two refused connections. */
+    @Test
+    fun twoConnectRetriesRecoverFromTwoRefusals() {
+        val factory = CountingFactory(ConnectException("refused"), ConnectException("refused"))
+        val received = commandsReceived(factory, connectRetries = 2) { client -> client.refresh() }
+        assertEquals(1, received)
+        assertEquals(3, factory.created)
+    }
+
+    /** With no connection retries, a refused connection fails the call. */
+    @Test
+    fun zeroConnectRetriesSurfacesRefusal() {
+        val factory = CountingFactory(ConnectException("refused"))
+        val received = commandsReceived(factory, connectRetries = 0) { client ->
+            assertFailsWith<ConnectException> { client.refresh() }
+        }
+        assertEquals(0, received)
+        assertEquals(1, factory.created)
+    }
+
+    /** With no connection retries, a call still recovers from a dropped connection. */
+    @Test
+    fun zeroConnectRetriesStillRecoversFromDrop() {
+        val factory = CountingFactory()
+        val received = commandsReceived(factory, drops = 1, connectRetries = 0) { client -> client.refresh() }
+        assertEquals(2, received)
+        assertEquals(2, factory.created)
+    }
+
+    /** With no drop retries, a refused connection is still retried, but a drop fails the call. */
+    @Test
+    fun zeroDropRetriesSurfacesDrop() {
+        val factory = CountingFactory(ConnectException("refused"))
+        val received = commandsReceived(factory, drops = 1, dropRetries = 0) { client ->
+            assertFailsWith<IOException> { client.refresh() }
+        }
+        assertEquals(1, received)
+        assertEquals(2, factory.created)
     }
 }
