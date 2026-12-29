@@ -145,6 +145,13 @@ discarded rather than mistaken for the next call's response. The only unclosable
 residual is a probe reply still in flight during that drain — the protocol has no
 request/reply correlation id to fully close it — but the next call self-corrects.
 
+### Retried updates
+
+When the connection drops during an `update`, the first attempt may have reached
+the device and lost only its reply. The retry therefore resends the state already
+worked out rather than running the change on the new state, which would apply a
+relative change twice.
+
 ### Concurrency
 
 `MideaClient` owns one stateful connection, so interleaving calls would corrupt

@@ -89,6 +89,11 @@ class MideaClient(
      * current state, which is then sent. Returns the resulting state. Only the fields
      * you touch change; the rest carry over from the current state.
      *
+     * If the connection drops, the update is retried once with the same values, so a
+     * relative change (such as raising the temperature by one) isn't applied twice. If
+     * the call throws, for example on a timeout, the device may still have applied the
+     * change, so call [refresh] before repeating a relative one.
+     *
      * ```kotlin
      * client.update { set ->
      *     set.powerOn = true
@@ -97,13 +102,16 @@ class MideaClient(
      * }
      * ```
      */
-    fun update(change: (SetState) -> Unit): ACState = withConnection {
-        it.sendApplicationFrame(Command.getState())
-        val current = readState(it)
-        val set = SetState(current)
-        change(set)
-        it.sendApplicationFrame(set.encode())
-        readState(it)
+    fun update(change: (SetState) -> Unit): ACState {
+        var changed: SetState? = null
+        return withConnection { connection ->
+            val set = changed ?: run {
+                connection.sendApplicationFrame(Command.getState())
+                SetState(readState(connection)).also(change).also { changed = it }
+            }
+            connection.sendApplicationFrame(set.encode())
+            readState(connection)
+        }
     }
 
     private fun ensureConnected() {
