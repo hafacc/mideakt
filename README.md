@@ -148,9 +148,19 @@ request/reply correlation id to fully close it — but the next call self-correc
 ### Retried updates
 
 When the connection drops during an `update`, the first attempt may have reached
-the device and lost only its reply. The retry therefore resends the state already
+the device and lost only its reply. A retry therefore resends the state already
 worked out rather than running the change on the new state, which would apply a
 relative change twice.
+
+### Retried connections
+
+The module frees its single connection slot lazily, so a connection opened within
+about a second of the last one closing can be refused or dropped. Any connection may
+closely follow an earlier one, so a failure to connect is retried after a one-second
+wait. Dropped connections are counted separately, so a call that reconnects after a
+drop can still retry that reconnect. `toggleDisplay` is never sent twice, but it is
+retried while nothing has been sent. A timeout isn't retried: the device is present
+but slow, and reconnecting can't change that.
 
 ### Concurrency
 
