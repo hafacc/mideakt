@@ -13,7 +13,7 @@ class ConnectionTest {
     /** A device that answers the handshake with an error packet has turned the token down. */
     @Test
     fun handshakeErrorPacketIsRejection() {
-        ServerSocket(0).use { server ->
+        ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { server ->
             val device = thread {
                 server.accept().use { socket ->
                     socket.getInputStream().read(ByteArray(256))
@@ -44,7 +44,7 @@ class ConnectionTest {
             override fun createSocket(host: InetAddress, port: Int, localHost: InetAddress, localPort: Int): Socket =
                 error("unused")
         }
-        ServerSocket(0).use { server ->
+        ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { server ->
             val connection = MideaConnection("127.0.0.1", server.localPort, 1, 3, factory)
             connection.connect()
             connection.disconnect()

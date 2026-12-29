@@ -1,5 +1,6 @@
 package io.hafa.mideakt
 
+import java.net.InetAddress
 import java.net.ServerSocket
 import kotlin.concurrent.thread
 import kotlin.test.Test
@@ -84,7 +85,7 @@ class MideaktTest {
     /** A device that answers the handshake with an error packet has turned the token down. */
     @Test
     fun handshakeErrorPacketIsRejection() {
-        ServerSocket(0).use { server ->
+        ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { server ->
             val device = thread {
                 server.accept().use { socket ->
                     socket.getInputStream().read(ByteArray(256))
