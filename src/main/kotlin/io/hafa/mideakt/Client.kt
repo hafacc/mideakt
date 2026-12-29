@@ -14,9 +14,12 @@ import javax.net.SocketFactory
  * instance. It is [AutoCloseable], so prefer `use { }`. Protocol V3 uses a token/key
  * handshake; version-2 devices use an unauthenticated `0x5A5A` transport with no handshake.
  *
- * If opening the connection fails, a call waits a second and tries once more. If an open
- * connection drops, the call reconnects after a second and sends again once, except as noted
- * on [toggleDisplay]. A timeout is thrown right away.
+ * If opening a connection fails, it is tried up to `connectRetries` more times, waiting a
+ * second first and twice as long before each later try, up to 30 seconds. If an open
+ * connection drops, a call waits a second, reconnects and sends again, up to `dropRetries`
+ * times, except as noted on [toggleDisplay]. Each reconnect gets its own `connectRetries`.
+ * Both are 1 by default, and an app that does its own retrying can set either to 0. A
+ * timeout is thrown right away, never retried.
  *
  * Pass a [SocketFactory] to choose the network the device connection uses, such as an
  * Android `Network.socketFactory` for Wi-Fi.
@@ -41,7 +44,14 @@ class MideaClient(
     private val connectTimeoutMs: Int = DEFAULT_TIMEOUT_MS,
     private val readTimeoutMs: Int = DEFAULT_TIMEOUT_MS,
     private val socketFactory: SocketFactory = SocketFactory.getDefault(),
+    private val connectRetries: Int = 1,
+    private val dropRetries: Int = 1,
 ) : AutoCloseable {
+    init {
+        require(connectRetries >= 0) { "connectRetries must be at least 0, got $connectRetries" }
+        require(dropRetries >= 0) { "dropRetries must be at least 0, got $dropRetries" }
+    }
+
     private val host = credentials.ip
     private val port = credentials.port
     private val deviceId = credentials.id
@@ -64,9 +74,7 @@ class MideaClient(
     // The module frees its single connection slot lazily; reconnecting inside the same
     // second lands on a slot it still holds, so a retry waits this long first.
     private val reconnectCooldownMs = 1000L
-
-    private val connectRetries = 1
-    private val dropRetries = 1
+    private val maxConnectWaitMs = 30_000L
 
     /** Closes the underlying connection; a later call reconnects automatically. */
     fun disconnect() {
@@ -124,12 +132,14 @@ class MideaClient(
 
     /**
      * Opens the connection unless one is already open. If that fails with an [IOException]
-     * other than a timeout, waits and tries again, up to [connectRetries] times.
+     * other than a timeout, waits and tries again, up to [connectRetries] times. The wait
+     * starts at [reconnectCooldownMs] and doubles each time, up to [maxConnectWaitMs].
      */
     private fun ensureConnected() {
         if (connection != null && System.currentTimeMillis() - authenticatedAt < sessionLifetimeMs) return
         disconnect()
         var retriesLeft = connectRetries
+        var waitMs = reconnectCooldownMs
         while (connection == null) {
             try {
                 connection = openConnection()
@@ -138,7 +148,8 @@ class MideaClient(
             } catch (e: IOException) {
                 if (retriesLeft == 0) throw e
                 retriesLeft--
-                Thread.sleep(reconnectCooldownMs)
+                Thread.sleep(waitMs)
+                waitMs = (waitMs * 2).coerceAtMost(maxConnectWaitMs)
             }
         }
         authenticatedAt = System.currentTimeMillis()

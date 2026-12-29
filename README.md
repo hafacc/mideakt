@@ -86,6 +86,14 @@ app can tell the two apart. When no device can be set up, the error's `failures`
 list each device with the reason it failed. Version-2 devices need no cloud key,
 so a home with only those can call `Setup.run()` with no account.
 
+By default a client tries once more when it can't connect, and reconnects and sends
+again once when an open connection drops. Timeouts are never retried. An app that does
+its own retrying can set either count to 0:
+
+```kotlin
+val client = MideaClient(credentials, connectRetries = 0, dropRetries = 0)
+```
+
 ### Manual setup
 
 `Setup.run` is the high-level path. To find devices that ignore broadcasts, discover
@@ -157,10 +165,11 @@ relative change twice.
 The module frees its single connection slot lazily, so a connection opened within
 about a second of the last one closing can be refused or dropped. Any connection may
 closely follow an earlier one, so a failure to connect is retried after a one-second
-wait. Dropped connections are counted separately, so a call that reconnects after a
-drop can still retry that reconnect. `toggleDisplay` is never sent twice, but it is
-retried while nothing has been sent. A timeout isn't retried: the device is present
-but slow, and reconnecting can't change that.
+wait, which doubles for each later try. Dropped connections are counted separately
+(`dropRetries`, not `connectRetries`), so a call that reconnects after a drop can still
+retry that reconnect. `toggleDisplay` is never sent twice, but it is retried while
+nothing has been sent. A timeout isn't retried: the device is present but slow, and
+reconnecting can't change that.
 
 ### Concurrency
 
