@@ -80,6 +80,9 @@ client.update { set ->
 }
 ```
 
+The AC can keep reporting its old state for a while after a change, so a second `update`
+soon after can undo the first. Put changes made close together in one `update`.
+
 Setup throws `CloudLoginException` when the cloud rejects the email or password,
 and `NotInAccountException` when the AC isn't registered to that account, so an
 app can tell the two apart. When no device can be set up, the error's `failures`

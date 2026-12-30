@@ -111,6 +111,9 @@ class MideaClient(
      * current state, which is then sent. Returns the resulting state. Only the fields
      * you touch change; the rest carry over from the current state.
      *
+     * The AC can keep reporting its old state for a while after a change, so a second
+     * update soon after can undo the first. Put changes made close together in one update.
+     *
      * If the connection drops, the same values are sent again, so a relative change (such
      * as raising the temperature by one) isn't applied twice. If the call throws, for
      * example on a timeout, the device may still have applied the change, so call [refresh]
