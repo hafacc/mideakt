@@ -142,9 +142,9 @@ fun refreshWithRetries(client: MideaClient): ACState {
 A new connection waits until a second has passed since this process last closed one to the
 same AC, which can take that long to accept another. One second is an unmeasured default.
 Raise it for an AC that takes longer, or pass 0 to never wait; `Setup.run` and
-`Setup.credentials` take it too. It doesn't replace the waits above: a refused or
-timed-out connection isn't a close, and another process's connections, such as a separate
-widget's, aren't counted.
+`Setup.credentials` take it too. It doesn't replace the waits above: an attempt
+to connect that timed out counts as a close, but a refused one doesn't, and neither do
+another process's connections, such as a separate widget's.
 
 ```kotlin
 val client = MideaClient(credentials, reconnectDelayMs = 2_000)
@@ -223,8 +223,9 @@ connection opened too soon can be refused, dropped or left unanswered. Any conne
 closely follow an earlier one: a reconnect after a drop or an expired session, setup's
 second key, or a client the app just rebuilt. So the time of the last close is kept per
 host and port for the whole process, and every new connection waits out what remains of
-`reconnectDelayMs`. The wait comes before the connect timeout starts. A connection that
-never opened doesn't count as a close. Another process, such as a widget's if it runs
+`reconnectDelayMs`. The wait comes before the connect timeout starts. An attempt that
+timed out counts as a close, because the AC may have accepted it anyway. One that was
+refused or failed some other way doesn't. Another process, such as a widget's if it runs
 separately, isn't covered.
 
 ### Retried connections

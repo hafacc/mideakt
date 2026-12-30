@@ -26,10 +26,11 @@ import javax.net.SocketFactory
  * `readTimeoutMs`. Both are 6 seconds by default, and 0 waits forever.
  *
  * A new connection waits until `reconnectDelayMs` have passed since this process last closed
- * one to the same host and port, whichever client closed it. It is a second by default;
- * raise it for a device that takes longer to accept another connection, or pass 0 to never
- * wait. The wait isn't part of `connectTimeoutMs`, and interrupting it throws
- * [InterruptedException] without connecting.
+ * one to the same host and port, whichever client closed it. An attempt that timed out counts
+ * as a close, but a refused one doesn't. The delay is a second by default; raise it for a
+ * device that takes longer to accept another connection, or pass 0 to never wait. The wait
+ * isn't part of `connectTimeoutMs`, and interrupting it throws [InterruptedException] without
+ * connecting.
  *
  * Pass a [SocketFactory] to choose the network the device connection uses, such as an
  * Android `Network.socketFactory` for Wi-Fi.
