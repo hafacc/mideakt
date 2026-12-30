@@ -2,6 +2,7 @@ package io.hafa.mideakt
 
 import java.io.IOException
 import java.io.InputStream
+import java.net.ConnectException
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicInteger
@@ -197,5 +198,13 @@ class SetupTest {
             }
             assertEquals(0, factory.created)
         }
+    }
+
+    /** Each key that can't connect is tried once. */
+    @Test
+    fun refusedKeysAreNotRetried() {
+        val factory = CountingFactory(ConnectException("refused"), SocketTimeoutException("slow"))
+        assertFailsWith<SocketTimeoutException> { checkPairs(1, factory, reconnectDelayMs = 0) }
+        assertEquals(2, factory.created)
     }
 }

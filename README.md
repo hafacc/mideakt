@@ -86,18 +86,53 @@ app can tell the two apart. When no device can be set up, the error's `failures`
 list each device with the reason it failed. Version-2 devices need no cloud key,
 so a home with only those can call `Setup.run()` with no account.
 
-By default a client tries once more when it can't connect, and reconnects and sends
-again once when an open connection drops. Timeouts are never retried. An app that does
-its own retrying can set either count to 0:
+When an open connection drops, a client reconnects and sends again, once. When it can't
+connect, including that reconnect, it throws at once and leaves trying again to your app,
+which knows how long it can wait. Wait 1 second and try again, then 2 seconds; quicker
+attempts may keep the AC busy:
 
 ```kotlin
-val client = MideaClient(credentials, connectRetries = 0, dropRetries = 0)
+import io.hafa.mideakt.ACState
+import io.hafa.mideakt.MideaClient
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
+
+fun refreshWithRetries(client: MideaClient): ACState {
+    for (waitMs in listOf(1_000L, 2_000L)) {
+        try {
+            return client.refresh()
+        } catch (e: IOException) {
+            // a timeout is an InterruptedIOException too, but is worth retrying
+            if (e is InterruptedIOException && e !is SocketTimeoutException) throw e
+            Thread.sleep(waitMs)
+        }
+    }
+    return client.refresh()
+}
 ```
+
+- Try again only after a `java.io.IOException`, timeouts included. Don't after an
+  interruption, a rejected key (`HandshakeRejectedException`) or any other
+  `io.hafa.mideakt.ProtocolException`. That one isn't an `IOException`, unlike
+  `java.net.ProtocolException`, so check which one you import.
+- An `update` that sets absolute values is safe to repeat. The change may have been applied
+  even though the call threw, so call `refresh()` before repeating a relative one, such as
+  `set.targetTemperature += 1`.
+- `toggleDisplay` is never sent twice, so it can throw when the AC has closed an idle
+  connection. If it throws, call `refresh()` and check `displayOn`
+  before toggling again.
+- The AC can keep reporting its old state for a while, so don't repeat a toggle or a relative
+  `update` on the first reading; wait and check again.
+- If it still fails, the AC may have a new address. Run `Discovery.discover()`, find the
+  device with the same `id`, and make a new client with its `ip`.
 
 A new connection waits until a second has passed since this process last closed one to the
 same AC, which can take that long to accept another. One second is an unmeasured default.
 Raise it for an AC that takes longer, or pass 0 to never wait; `Setup.run` and
-`Setup.credentials` take it too:
+`Setup.credentials` take it too. It doesn't replace the waits above: a refused or
+timed-out connection isn't a close, and another process's connections, such as a separate
+widget's, aren't counted.
 
 ```kotlin
 val client = MideaClient(credentials, reconnectDelayMs = 2_000)
@@ -165,7 +200,7 @@ request/reply correlation id to fully close it — but the next call self-correc
 ### Retried updates
 
 When the connection drops during an `update`, the first attempt may have reached
-the device and lost only its reply. A retry therefore resends the state already
+the device and lost only its reply. The one retry therefore resends the state already
 worked out rather than running the change on the new state, which would apply a
 relative change twice.
 
@@ -182,12 +217,12 @@ separately, isn't covered.
 
 ### Retried connections
 
-The AC may still be busy with a connection this process didn't close, so a failure to
-connect is retried after a one-second wait, which doubles for each later try. Dropped connections are counted separately
-(`dropRetries`, not `connectRetries`), so a call that reconnects after a drop can still
-retry that reconnect. `toggleDisplay` is never sent twice, but it is retried while
-nothing has been sent. A timeout isn't retried: the device is present but slow, and
-reconnecting can't change that.
+Opening a connection is tried once, because only the app knows how long it can wait: a
+widget may have a few seconds, a background job minutes. An open connection that drops is
+different: devices close idle ones, so the client reconnects and sends again once. If that
+reconnect fails, its error is thrown. `toggleDisplay` is never sent twice, since a second
+toggle would undo the first. Setup follows the same rule: a key check that can't
+connect isn't retried, and the app can run setup again.
 
 ### Concurrency
 

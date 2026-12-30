@@ -1,5 +1,6 @@
 package io.hafa.mideakt
 
+import java.io.FilterInputStream
 import java.io.IOException
 import java.net.ConnectException
 import java.net.InetAddress
@@ -45,27 +46,29 @@ class ClientTest {
             val credentials = DeviceCredentials(
                 DiscoveredDevice(1, "127.0.0.1", server.localPort, 2, "ac", null),
             )
-            val state = MideaClient(credentials, reconnectDelayMs = 0).use { client -> client.update { it.targetTemperature += 1 } }
+            val state = MideaClient(credentials, reconnectDelayMs = 0).use { client ->
+                client.update { it.targetTemperature += 1 }
+            }
             assertEquals(23.0, state.targetTemperature)
             device.join(5_000)
         }
     }
 
     private fun localCredentials(port: Int, version: Int = 2) = DeviceCredentials(
-        DiscoveredDevice(1, "127.0.0.1", port, version, "ac", null), ByteArray(64), ByteArray(32),
+        DiscoveredDevice(1, "127.0.0.1", port, version, "ac", null),
+        ByteArray(64),
+        ByteArray(32),
     )
 
     /**
-     * Runs [block] with a client of a version-2 device, made with [connectRetries] and
-     * [dropRetries], and returns how many commands the device got. The device closes the
+     * Runs [block] with a client of a version-2 device that waits [reconnectDelayMs] to
+     * reconnect, and returns how many commands the device got. The device closes the
      * connection on the first [drops] commands and answers the rest with its state. It drops
      * connections that arrive within [busyMs] of the last one ending.
      */
     private fun commandsReceived(
         factory: SocketFactory,
         drops: Int = 0,
-        connectRetries: Int = 1,
-        dropRetries: Int = 1,
         busyMs: Long = 0,
         reconnectDelayMs: Int = 0,
         block: (MideaClient) -> Unit,
@@ -81,42 +84,21 @@ class ClientTest {
             MideaClient(
                 localCredentials(port),
                 socketFactory = factory,
-                connectRetries = connectRetries,
-                dropRetries = dropRetries,
                 reconnectDelayMs = reconnectDelayMs,
             ).use(block)
         }
         return received.get()
     }
 
-    /** A call whose first connection is refused connects again and succeeds. */
+    /** A call that can't connect fails after one attempt. */
     @Test
-    fun refusedConnectionIsRetried() {
+    fun refusedConnectionIsNotRetried() {
         val factory = CountingFactory(ConnectException("refused"))
         val received = commandsReceived(factory) { client ->
-            assertEquals(22.0, client.refresh().targetTemperature)
+            assertFailsWith<ConnectException> { client.refresh() }
         }
-        assertEquals(1, received)
-        assertEquals(2, factory.created)
-    }
-
-    /** A connection that a version-3 device closes during the handshake is tried once more. */
-    @Test
-    fun droppedHandshakeIsRetried() {
-        val factory = CountingFactory()
-        ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { server ->
-            val device = thread { repeat(2) { server.accept().close() } }
-            val credentials = DeviceCredentials(
-                DiscoveredDevice(1, "127.0.0.1", server.localPort, 3, "ac", null),
-                ByteArray(64),
-                ByteArray(32),
-            )
-            MideaClient(credentials, socketFactory = factory, reconnectDelayMs = 0).use { client ->
-                assertFailsWith<IOException> { client.refresh() }
-            }
-            device.join(5_000)
-        }
-        assertEquals(2, factory.created)
+        assertEquals(0, received)
+        assertEquals(1, factory.created)
     }
 
     /** A connection that times out isn't tried again. */
@@ -130,18 +112,32 @@ class ClientTest {
         assertEquals(1, factory.created)
     }
 
-    /** A call recovers when its connection drops and the first attempt to reconnect is refused. */
+    /** A connection that a version-3 device closes during the handshake isn't tried again. */
     @Test
-    fun refusedReconnectIsRetried() {
-        val factory = CountingFactory(null, ConnectException("refused"))
-        val received = commandsReceived(factory, drops = 1) { client -> client.refresh() }
+    fun droppedHandshakeIsNotRetried() {
+        val factory = CountingFactory()
+        withDevice(serve = {}) { port ->
+            MideaClient(localCredentials(port, version = 3), socketFactory = factory, reconnectDelayMs = 0).use {
+                assertFailsWith<IOException> { it.refresh() }
+            }
+        }
+        assertEquals(1, factory.created)
+    }
+
+    /** A call whose connection drops sends again on a new one. */
+    @Test
+    fun dropIsResent() {
+        val factory = CountingFactory()
+        val received = commandsReceived(factory, drops = 1) { client ->
+            assertEquals(22.0, client.refresh().targetTemperature)
+        }
         assertEquals(2, received)
-        assertEquals(3, factory.created)
+        assertEquals(2, factory.created)
     }
 
     /** A call whose connection drops again after it reconnects fails. */
     @Test
-    fun dropIsRetriedOnlyOnce() {
+    fun dropIsResentOnlyOnce() {
         val factory = CountingFactory()
         val received = commandsReceived(factory, drops = 2) { client ->
             assertFailsWith<IOException> { client.refresh() }
@@ -150,62 +146,42 @@ class ClientTest {
         assertEquals(2, factory.created)
     }
 
-    /** The display toggle connects again after a refused connection. */
+    /** A call whose connection drops fails if it can't reconnect. */
     @Test
-    fun toggleRetriesRefusedConnection() {
-        val factory = CountingFactory(ConnectException("refused"))
-        val received = commandsReceived(factory) { client -> client.toggleDisplay() }
+    fun refusedReconnectIsNotRetried() {
+        val factory = CountingFactory(null, ConnectException("refused"))
+        val received = commandsReceived(factory, drops = 1) { client ->
+            assertFailsWith<ConnectException> { client.refresh() }
+        }
         assertEquals(1, received)
         assertEquals(2, factory.created)
     }
 
-    /** The display toggle is sent only once when its reply is lost, however many retries are allowed. */
+    /** The display toggle is sent only once when its reply is lost. */
     @Test
     fun toggleIsSentOnlyOnce() {
         val factory = CountingFactory()
-        val received = commandsReceived(factory, drops = 1, dropRetries = 2) { client ->
+        val received = commandsReceived(factory, drops = 1) { client ->
             assertFailsWith<IOException> { client.toggleDisplay() }
         }
         assertEquals(1, received)
         assertEquals(1, factory.created)
     }
 
-    /** With two connection retries, a call recovers from two refused connections. */
+    /** The display toggle reconnects when the connection fails before it is sent. */
     @Test
-    fun twoConnectRetriesRecoverFromTwoRefusals() {
-        val factory = CountingFactory(ConnectException("refused"), ConnectException("refused"))
-        val received = commandsReceived(factory, connectRetries = 2) { client -> client.refresh() }
-        assertEquals(1, received)
-        assertEquals(3, factory.created)
-    }
-
-    /** With no connection retries, a refused connection fails the call. */
-    @Test
-    fun zeroConnectRetriesSurfacesRefusal() {
-        val factory = CountingFactory(ConnectException("refused"))
-        val received = commandsReceived(factory, connectRetries = 0) { client ->
-            assertFailsWith<ConnectException> { client.refresh() }
+    fun toggleReconnectsBeforeSending() {
+        val factory = object : CountingFactory() {
+            override fun openSocket(): Socket {
+                val isFirst = created == 1
+                return object : Socket() {
+                    override fun getInputStream() = object : FilterInputStream(super.getInputStream()) {
+                        override fun available(): Int = if (isFirst) throw IOException("dropped") else super.available()
+                    }
+                }
+            }
         }
-        assertEquals(0, received)
-        assertEquals(1, factory.created)
-    }
-
-    /** With no connection retries, a call still recovers from a dropped connection. */
-    @Test
-    fun zeroConnectRetriesStillRecoversFromDrop() {
-        val factory = CountingFactory()
-        val received = commandsReceived(factory, drops = 1, connectRetries = 0) { client -> client.refresh() }
-        assertEquals(2, received)
-        assertEquals(2, factory.created)
-    }
-
-    /** With no drop retries, a refused connection is still retried, but a drop fails the call. */
-    @Test
-    fun zeroDropRetriesSurfacesDrop() {
-        val factory = CountingFactory(ConnectException("refused"))
-        val received = commandsReceived(factory, drops = 1, dropRetries = 0) { client ->
-            assertFailsWith<IOException> { client.refresh() }
-        }
+        val received = commandsReceived(factory) { client -> client.toggleDisplay() }
         assertEquals(1, received)
         assertEquals(2, factory.created)
     }
@@ -239,7 +215,7 @@ class ClientTest {
     fun secondClientWaits() {
         withDevice(busyMs = 500, ::answerQueries) { port ->
             MideaClient(localCredentials(port)).use { it.refresh() }
-            MideaClient(localCredentials(port), dropRetries = 0).use { it.refresh() }
+            MideaClient(localCredentials(port)).use { it.refresh() }
         }
     }
 
