@@ -5,7 +5,6 @@ import java.net.ConnectException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.net.SocketAddress
 import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.SocketFactory
@@ -15,14 +14,6 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 
 class ClientTest {
-    /** A captured 0xC0 response, with [setting] as its mode and temperature byte. */
-    private fun stateResponse(setting: Byte): ByteArray {
-        val frame = "aa23ac00000000000303c00146507f7f000000000064580000000000000000000000001a".hexToByteArray()
-        frame[12] = setting
-        frame[frame.size - 1] = Frame.checksum(frame, 1, frame.size - 1).toByte()
-        return frame
-    }
-
     /** Reads one command from a version-2 client, or null once it has disconnected. */
     private fun readCommand(socket: Socket): ByteArray? {
         val buffer = ByteArray(1024)
@@ -54,67 +45,45 @@ class ClientTest {
             val credentials = DeviceCredentials(
                 DiscoveredDevice(1, "127.0.0.1", server.localPort, 2, "ac", null),
             )
-            val state = MideaClient(credentials).use { client -> client.update { it.targetTemperature += 1 } }
+            val state = MideaClient(credentials, reconnectDelayMs = 0).use { client -> client.update { it.targetTemperature += 1 } }
             assertEquals(23.0, state.targetTemperature)
             device.join(5_000)
         }
     }
 
-    /** Makes sockets, failing the nth connection with the nth of [errors], if there is one. */
-    private class CountingFactory(private vararg val errors: IOException?) : SocketFactory() {
-        var created = 0
-
-        override fun createSocket(): Socket {
-            val error = errors.getOrNull(created++) ?: return Socket()
-            return object : Socket() {
-                override fun connect(endpoint: SocketAddress?, timeout: Int) = throw error
-            }
-        }
-
-        override fun createSocket(host: String, port: Int): Socket = error("unused")
-        override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
-            error("unused")
-        override fun createSocket(host: InetAddress, port: Int): Socket = error("unused")
-        override fun createSocket(host: InetAddress, port: Int, localHost: InetAddress, localPort: Int): Socket =
-            error("unused")
-    }
+    private fun localCredentials(port: Int, version: Int = 2) = DeviceCredentials(
+        DiscoveredDevice(1, "127.0.0.1", port, version, "ac", null), ByteArray(64), ByteArray(32),
+    )
 
     /**
      * Runs [block] with a client of a version-2 device, made with [connectRetries] and
      * [dropRetries], and returns how many commands the device got. The device closes the
-     * connection on the first [drops] commands and answers the rest with its state.
+     * connection on the first [drops] commands and answers the rest with its state. It drops
+     * connections that arrive within [busyMs] of the last one ending.
      */
     private fun commandsReceived(
         factory: SocketFactory,
         drops: Int = 0,
         connectRetries: Int = 1,
         dropRetries: Int = 1,
+        busyMs: Long = 0,
+        reconnectDelayMs: Int = 0,
         block: (MideaClient) -> Unit,
     ): Int {
         val received = AtomicInteger()
-        ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { server ->
-            thread(isDaemon = true) {
-                try {
-                    while (true) {
-                        server.accept().use { socket ->
-                            while (readCommand(socket) != null) {
-                                if (received.incrementAndGet() <= drops) break
-                                socket.getOutputStream().write(V2Packet.encode(1, stateResponse(0x46)))
-                            }
-                        }
-                    }
-                } catch (_: IOException) {
-                    // the server closed
-                }
+        val serve = { socket: Socket ->
+            while (readCommand(socket) != null) {
+                if (received.incrementAndGet() <= drops) break
+                socket.getOutputStream().write(V2Packet.encode(1, stateResponse(0x46)))
             }
-            val credentials = DeviceCredentials(
-                DiscoveredDevice(1, "127.0.0.1", server.localPort, 2, "ac", null),
-            )
+        }
+        withDevice(busyMs, serve) { port ->
             MideaClient(
-                credentials,
+                localCredentials(port),
                 socketFactory = factory,
                 connectRetries = connectRetries,
                 dropRetries = dropRetries,
+                reconnectDelayMs = reconnectDelayMs,
             ).use(block)
         }
         return received.get()
@@ -142,7 +111,7 @@ class ClientTest {
                 ByteArray(64),
                 ByteArray(32),
             )
-            MideaClient(credentials, socketFactory = factory).use { client ->
+            MideaClient(credentials, socketFactory = factory, reconnectDelayMs = 0).use { client ->
                 assertFailsWith<IOException> { client.refresh() }
             }
             device.join(5_000)
@@ -239,5 +208,44 @@ class ClientTest {
         }
         assertEquals(1, received)
         assertEquals(2, factory.created)
+    }
+
+    private fun answerQueries(socket: Socket) {
+        while (readCommand(socket) != null) {
+            socket.getOutputStream().write(V2Packet.encode(1, stateResponse(0x46)))
+        }
+    }
+
+    /** A call whose connection drops waits for the device to free it before reconnecting. */
+    @Test
+    fun dropWaitsBeforeReconnecting() {
+        val received = commandsReceived(CountingFactory(), drops = 1, busyMs = 300, reconnectDelayMs = 700) { client ->
+            client.refresh()
+        }
+        assertEquals(2, received)
+    }
+
+    /** With no delay, a call whose connection drops reconnects while the device is still busy. */
+    @Test
+    fun zeroDelayReconnectsAtOnce() {
+        val received = commandsReceived(CountingFactory(), drops = 1, busyMs = 10_000) { client ->
+            assertFailsWith<IOException> { client.refresh() }
+        }
+        assertEquals(1, received)
+    }
+
+    /** By default, a second client of a device waits for it to free the first one's connection. */
+    @Test
+    fun secondClientWaits() {
+        withDevice(busyMs = 500, ::answerQueries) { port ->
+            MideaClient(localCredentials(port)).use { it.refresh() }
+            MideaClient(localCredentials(port), dropRetries = 0).use { it.refresh() }
+        }
+    }
+
+    @Test
+    fun negativeReconnectDelayIsRejected() {
+        assertFailsWith<IllegalArgumentException> { MideaClient(localCredentials(1), reconnectDelayMs = -1) }
+        assertFailsWith<IllegalArgumentException> { Setup.run(devices = emptyList(), reconnectDelayMs = -1) }
     }
 }

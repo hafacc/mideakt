@@ -53,6 +53,10 @@ data class SetupFailure(
  * its result as `devices`. `socketFactory` makes the sockets for the local checks, as in
  * [credentials].
  *
+ * Checking a second key for a device waits until `reconnectDelayMs` have passed since the
+ * first key's connection closed; see [MideaClient]. If the calling thread is interrupted,
+ * setup stops and throws [InterruptedException].
+ *
  * On Android, discovery and the local checks must use the Wi-Fi:
  *
  * ```kotlin
@@ -74,14 +78,16 @@ object Setup {
         password: String,
         devices: List<DiscoveredDevice> = Discovery.discover(),
         socketFactory: SocketFactory = SocketFactory.getDefault(),
-    ): List<DeviceCredentials> = run(SmartHomeCloud(account, password), devices, socketFactory)
+        reconnectDelayMs: Int = MideaClient.DEFAULT_RECONNECT_DELAY_MS,
+    ): List<DeviceCredentials> = run(SmartHomeCloud(account, password), devices, socketFactory, reconnectDelayMs)
 
     /** Runs setup on [devices] against [cloud], signing in only if one is version 3; see [Setup]. */
     fun run(
         cloud: SmartHomeCloud,
         devices: List<DiscoveredDevice> = Discovery.discover(),
         socketFactory: SocketFactory = SocketFactory.getDefault(),
-    ): List<DeviceCredentials> = provisionAll(cloud, devices, socketFactory)
+        reconnectDelayMs: Int = MideaClient.DEFAULT_RECONNECT_DELAY_MS,
+    ): List<DeviceCredentials> = provisionAll(cloud, devices, socketFactory, reconnectDelayMs)
 
     /**
      * Runs setup on version-2 [devices], which need no account; a version-3 device among them
@@ -90,13 +96,17 @@ object Setup {
     fun run(
         devices: List<DiscoveredDevice> = Discovery.discover(),
         socketFactory: SocketFactory = SocketFactory.getDefault(),
-    ): List<DeviceCredentials> = provisionAll(null, devices, socketFactory)
+        reconnectDelayMs: Int = MideaClient.DEFAULT_RECONNECT_DELAY_MS,
+    ): List<DeviceCredentials> = provisionAll(null, devices, socketFactory, reconnectDelayMs)
 
+    @Suppress("ThrowsCount")
     private fun provisionAll(
         cloud: SmartHomeCloud?,
         devices: List<DiscoveredDevice>,
         socketFactory: SocketFactory,
+        reconnectDelayMs: Int,
     ): List<DeviceCredentials> {
+        requireReconnectDelay(reconnectDelayMs)
         if (devices.isEmpty()) throw SetupException("No devices found")
         val session = if (cloud != null && devices.any { it.version >= 3 }) cloud.login() else null
 
@@ -104,12 +114,15 @@ object Setup {
         val pool = Executors.newFixedThreadPool(devices.size)
         val outcomes = try {
             devices.map { device ->
-                pool.submit<Result<DeviceCredentials>> { runCatching { credentials(device, session, socketFactory) } }
+                pool.submit<Result<DeviceCredentials>> {
+                    runCatching { credentials(device, session, socketFactory, reconnectDelayMs) }
+                }
             }
                 .map { it.get() }
         } finally {
-            pool.shutdown()
+            pool.shutdownNow()
         }
+        outcomes.forEach { outcome -> (outcome.exceptionOrNull() as? InterruptedException)?.let { throw it } }
 
         val results = outcomes.mapNotNull { it.getOrNull() }
         if (results.isNotEmpty()) return results
@@ -137,23 +150,43 @@ object Setup {
      *
      * [socketFactory] makes the sockets for the local check only; the cloud requests use the
      * default network. On Android, pass a Wi-Fi `Network.socketFactory` so the check reaches
-     * the device while the cloud requests may use mobile data.
+     * the device while the cloud requests may use mobile data. [reconnectDelayMs] is the least
+     * time between closing the first pair's connection and opening the second's; see [MideaClient].
      */
-    @Suppress("TooGenericExceptionCaught")
     fun credentials(
         device: DiscoveredDevice,
         session: SmartHomeSession? = null,
         socketFactory: SocketFactory = SocketFactory.getDefault(),
+        reconnectDelayMs: Int = MideaClient.DEFAULT_RECONNECT_DELAY_MS,
     ): DeviceCredentials {
-        if (device.version < 3) return checked(DeviceCredentials(device), socketFactory)
+        requireReconnectDelay(reconnectDelayMs)
+        val check = { credentials: DeviceCredentials -> checked(credentials, socketFactory, reconnectDelayMs) }
+        if (device.version < 3) return check(DeviceCredentials(device))
         if (session == null) throw AccountRequiredException()
+        return acceptedCredentials(device, check) { bigEndian ->
+            session.cloud.getToken(session, device.id, bigEndian)
+        }
+    }
+
+    /**
+     * Fetches [device]'s pair for each byte order with [fetchPair] and returns the first that
+     * passes [check], or throws as [credentials] does.
+     */
+    @Suppress("TooGenericExceptionCaught", "ThrowsCount")
+    internal fun acceptedCredentials(
+        device: DiscoveredDevice,
+        check: (DeviceCredentials) -> DeviceCredentials,
+        fetchPair: (bigEndian: Boolean) -> Pair<ByteArray, ByteArray>,
+    ): DeviceCredentials {
         var cloudError: Exception? = null
         var checkError: Exception? = null
         var rejection: Exception? = null
         var missing: Exception? = null
         for (bigEndian in listOf(false, true)) {
             val pair = try {
-                session.cloud.getToken(session, device.id, bigEndian)
+                fetchPair(bigEndian)
+            } catch (e: InterruptedException) {
+                throw e
             } catch (e: KeyNotFoundException) {
                 missing = e
                 null
@@ -166,7 +199,9 @@ object Setup {
             }
             if (pair != null) {
                 try {
-                    return checked(DeviceCredentials(device, pair.first, pair.second), socketFactory)
+                    return check(DeviceCredentials(device, pair.first, pair.second))
+                } catch (e: InterruptedException) {
+                    throw e
                 } catch (e: HandshakeRejectedException) {
                     rejection = e
                 } catch (e: Exception) {
@@ -191,8 +226,14 @@ object Setup {
         ?: rejection
         ?: missing!!
 
-    private fun checked(credentials: DeviceCredentials, socketFactory: SocketFactory): DeviceCredentials {
-        MideaClient(credentials, socketFactory = socketFactory).use { it.refresh() }
+    /** Queries the device with [credentials] and returns them, with the connection closed. */
+    internal fun checked(
+        credentials: DeviceCredentials,
+        socketFactory: SocketFactory,
+        reconnectDelayMs: Int,
+    ): DeviceCredentials {
+        MideaClient(credentials, socketFactory = socketFactory, reconnectDelayMs = reconnectDelayMs)
+            .use { it.refresh() }
         return credentials
     }
 }

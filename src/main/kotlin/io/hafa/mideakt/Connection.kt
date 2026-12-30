@@ -4,6 +4,7 @@ import java.io.DataInputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import javax.net.SocketFactory
 import kotlin.random.Random
 
@@ -13,11 +14,37 @@ import kotlin.random.Random
  */
 class HandshakeRejectedException(message: String) : ProtocolException(message)
 
+/** When this process last closed a connection to each address, shared by every [MideaConnection]. */
+internal object LastClosed {
+    private val nanoTimes = ConcurrentHashMap<InetSocketAddress, Long>()
+
+    /** Notes that a connection to [address] closed just now. */
+    fun record(address: InetSocketAddress) {
+        nanoTimes[address] = System.nanoTime()
+    }
+
+    /** How much of [delayMs] is left since the last close to [address]; 0 if there was none. */
+    fun remainingMs(address: InetSocketAddress, delayMs: Int): Long {
+        val closedAt = nanoTimes[address] ?: return 0
+        return (delayMs - (System.nanoTime() - closedAt) / 1_000_000).coerceAtLeast(0)
+    }
+
+    /** Waits until [delayMs] have passed since the last close to [address]. */
+    fun await(address: InetSocketAddress, delayMs: Int) {
+        var remaining = remainingMs(address, delayMs)
+        while (remaining > 0) {
+            Thread.sleep(remaining)
+            remaining = remainingMs(address, delayMs)
+        }
+    }
+}
+
 /**
  * Blocking TCP transport for the Midea LAN protocol. [version] 3 uses the "8370"
  * framing with the key handshake; version 2 uses the unauthenticated `0x5A5A`
- * framing directly (no handshake). Call from a background thread/coroutine; not
- * thread-safe.
+ * framing directly (no handshake). [connect] first waits until [reconnectDelayMs] have
+ * passed since the last connection to the same host and port closed. Call from a
+ * background thread/coroutine; not thread-safe.
  */
 @Suppress("TooManyFunctions")
 internal class MideaConnection(
@@ -26,25 +53,31 @@ internal class MideaConnection(
     private val deviceId: Long,
     private val version: Int,
     private val socketFactory: SocketFactory = SocketFactory.getDefault(),
+    private val reconnectDelayMs: Int = 0,
 ) {
     private var socket: Socket? = null
+    private var address: InetSocketAddress? = null
     private var input: DataInputStream? = null
     private var output: OutputStream? = null
     private var packetId = 0
     private var localKey: ByteArray? = null
 
     fun connect(connectTimeoutMs: Int = 6000, readTimeoutMs: Int = 6000) {
+        val newAddress = InetSocketAddress(host, port)
+        LastClosed.await(newAddress, reconnectDelayMs)
         val newSocket = socketFactory.createSocket()
-        newSocket.connect(InetSocketAddress(host, port), connectTimeoutMs)
-        newSocket.soTimeout = readTimeoutMs
+        newSocket.connect(newAddress, connectTimeoutMs)
         socket = newSocket
+        address = newAddress
+        newSocket.soTimeout = readTimeoutMs
         input = DataInputStream(newSocket.getInputStream())
         output = newSocket.getOutputStream()
     }
 
     fun disconnect() {
         try { socket?.close() } catch (_: Exception) {}
-        socket = null; input = null; output = null; localKey = null
+        address?.let(LastClosed::record)
+        socket = null; address = null; input = null; output = null; localKey = null
     }
 
     /** Runs the key handshake; throws [HandshakeRejectedException] when the pair is wrong for the device. */
