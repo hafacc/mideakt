@@ -140,6 +140,8 @@ class MideaClient(
                 connection.sendApplicationFrame(Command.getState())
                 SetState(readState(connection)).also(change).also { changed = it }
             }
+            // a report that arrived since the state reply would be read as the change's reply
+            drainStaleFrames(connection)
             connection.sendApplicationFrame(set.encode())
             readState(connection)
         }
