@@ -57,6 +57,60 @@ class ClientTest {
         }
     }
 
+    /** A report that arrives between the state reply and the change isn't taken for the change's reply. */
+    @Test
+    fun reportBeforeChangeIsIgnored() {
+        val reported = Semaphore(0)
+        val serve = { socket: Socket ->
+            val output = socket.getOutputStream()
+            readCommand(socket)
+            output.write(V2Packet.encode(1, stateResponse(0x46)))
+            output.write(V2Packet.encode(1, stateResponse(0x46)))
+            reported.release()
+            readCommand(socket)?.let { output.write(V2Packet.encode(1, stateResponse(it[12]))) }
+            readCommand(socket)
+            Unit
+        }
+        withDevice(serve = serve) { port ->
+            MideaClient(localCredentials(port), reconnectDelayMs = 0).use { client ->
+                val state = client.update {
+                    assertTrue(reported.tryAcquire(5, TimeUnit.SECONDS))
+                    it.targetTemperature += 1
+                }
+                assertEquals(23.0, state.targetTemperature)
+            }
+        }
+    }
+
+    /** A change is worked out once when the device closes the connection before it is sent. */
+    @Test
+    fun closeBeforeChangeResendsIt() {
+        val closed = Semaphore(0)
+        val commands = CopyOnWriteArrayList<ByteArray>()
+        val serve = { socket: Socket ->
+            readCommand(socket)?.let { command ->
+                commands += command
+                val setting = if (command[10].toInt() == 0x40) command[12] else 0x46
+                socket.getOutputStream().write(V2Packet.encode(1, stateResponse(setting)))
+            }
+            socket.close()
+            closed.release()
+        }
+        var changes = 0
+        withDevice(serve = serve) { port ->
+            MideaClient(localCredentials(port), reconnectDelayMs = 0).use { client ->
+                val state = client.update {
+                    assertTrue(closed.tryAcquire(5, TimeUnit.SECONDS))
+                    changes++
+                    it.targetTemperature += 1
+                }
+                assertEquals(23.0, state.targetTemperature)
+            }
+        }
+        assertEquals(1, changes)
+        assertEquals(listOf(0x41, 0x40), commands.map { it[10].toInt() })
+    }
+
     private fun localCredentials(port: Int, version: Int = 2) = DeviceCredentials(
         DiscoveredDevice(1, "127.0.0.1", port, version, "ac", null),
         ByteArray(64),
