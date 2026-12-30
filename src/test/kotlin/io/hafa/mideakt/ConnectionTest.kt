@@ -6,6 +6,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -95,7 +96,22 @@ class ConnectionTest {
         }
     }
 
-    /** A connection that never opened doesn't start the delay. */
+    /** A connect that times out makes the next one wait, as the device may have accepted it. */
+    @Test
+    fun timedOutConnectionStartsTheDelay() {
+        withDevice(serve = {}) { port ->
+            val startedAt = System.nanoTime()
+            val factory = CountingFactory(SocketTimeoutException("slow"))
+            val connection = MideaConnection("127.0.0.1", port, 1, 2, factory, reconnectDelayMs = 600)
+            assertFailsWith<SocketTimeoutException> { connection.connect() }
+            connection.connect()
+            val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
+            connection.disconnect()
+            assertTrue(elapsedMs >= 600, "connected after $elapsedMs ms")
+        }
+    }
+
+    /** A refused connection doesn't start the delay. */
     @Test
     fun refusedConnectionDoesNotStartTheDelay() {
         val address = InetSocketAddress("127.0.0.1", 1)

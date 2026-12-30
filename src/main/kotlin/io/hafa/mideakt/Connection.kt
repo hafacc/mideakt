@@ -18,7 +18,10 @@ import kotlin.random.Random
  */
 class HandshakeRejectedException(message: String) : ProtocolException(message)
 
-/** When this process last closed a connection to each address, shared by every [MideaConnection]. */
+/**
+ * When this process last closed a connection to each address, or gave up on one that timed
+ * out while opening, shared by every [MideaConnection].
+ */
 internal object LastClosed {
     private val nanoTimes = ConcurrentHashMap<InetSocketAddress, Long>()
 
@@ -47,8 +50,8 @@ internal object LastClosed {
  * Blocking TCP transport for the Midea LAN protocol. [version] 3 uses the "8370"
  * framing with the key handshake; version 2 uses the unauthenticated `0x5A5A`
  * framing directly (no handshake). [connect] first waits until [reconnectDelayMs] have
- * passed since the last connection to the same host and port closed. Call from a
- * background thread/coroutine; not thread-safe.
+ * passed since the last connection to the same host and port closed or timed out while
+ * opening. Call from a background thread/coroutine; not thread-safe.
  */
 @Suppress("TooManyFunctions")
 internal class MideaConnection(
@@ -71,7 +74,14 @@ internal class MideaConnection(
         val newAddress = InetSocketAddress(host, port)
         LastClosed.await(newAddress, reconnectDelayMs)
         val newSocket = socketFactory.createSocket()
-        newSocket.connect(newAddress, connectTimeoutMs)
+        try {
+            newSocket.connect(newAddress, connectTimeoutMs)
+        } catch (e: SocketTimeoutException) {
+            // the device may have accepted the connection anyway
+            newSocket.close()
+            LastClosed.record(newAddress)
+            throw e
+        }
         socket = newSocket
         address = newAddress
         newSocket.soTimeout = readTimeoutMs
