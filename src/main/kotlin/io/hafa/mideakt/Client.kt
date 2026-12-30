@@ -22,6 +22,9 @@ import javax.net.SocketFactory
  * library's [ProtocolException], such as [HandshakeRejectedException]. If it still fails, the
  * device may have a new address, which [Discovery] can find.
  *
+ * Opening a connection may take up to `connectTimeoutMs`, and each read from the device up to
+ * `readTimeoutMs`. Both are 6 seconds by default, and 0 waits forever.
+ *
  * A new connection waits until `reconnectDelayMs` have passed since this process last closed
  * one to the same host and port, whichever client closed it. It is a second by default;
  * raise it for a device that takes longer to accept another connection, or pass 0 to never
@@ -54,6 +57,8 @@ class MideaClient(
     private val reconnectDelayMs: Int = DEFAULT_RECONNECT_DELAY_MS,
 ) : AutoCloseable {
     init {
+        require(connectTimeoutMs >= 0) { "connectTimeoutMs must be at least 0, got $connectTimeoutMs" }
+        require(readTimeoutMs >= 0) { "readTimeoutMs must be at least 0, got $readTimeoutMs" }
         requireReconnectDelay(reconnectDelayMs)
     }
 

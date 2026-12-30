@@ -89,6 +89,13 @@ app can tell the two apart. When no device can be set up, the error's `failures`
 list each device with the reason it failed. Version-2 devices need no cloud key,
 so a home with only those can call `Setup.run()` with no account.
 
+Opening a connection waits up to 6 seconds, and so does each read from the AC. Both can be
+changed, and 0 waits forever:
+
+```kotlin
+val client = MideaClient(credentials, connectTimeoutMs = 3_000, readTimeoutMs = 5_000)
+```
+
 When an open connection drops, a client reconnects and sends again, once. When it can't
 connect, including that reconnect, it throws at once and leaves trying again to your app,
 which knows how long it can wait. Wait 1 second and try again, then 2 seconds; quicker
@@ -127,6 +134,8 @@ fun refreshWithRetries(client: MideaClient): ACState {
   `displayOn` before toggling again.
 - The AC can keep reporting its old state for a while, so don't repeat a toggle or a relative
   `update` on the first reading; wait and check again.
+- An app with little time in total should lower `connectTimeoutMs` and `readTimeoutMs`, to
+  leave room for another try.
 - If it still fails, the AC may have a new address. Run `Discovery.discover()`, find the
   device with the same `id`, and make a new client with its `ip`.
 
