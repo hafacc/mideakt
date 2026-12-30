@@ -258,6 +258,12 @@ class ClientTest {
     }
 
     @Test
+    fun negativeTimeoutsAreRejected() {
+        assertFailsWith<IllegalArgumentException> { MideaClient(localCredentials(1), connectTimeoutMs = -1) }
+        assertFailsWith<IllegalArgumentException> { MideaClient(localCredentials(1), readTimeoutMs = -1) }
+    }
+
+    @Test
     fun negativeReconnectDelayIsRejected() {
         assertFailsWith<IllegalArgumentException> { MideaClient(localCredentials(1), reconnectDelayMs = -1) }
         assertFailsWith<IllegalArgumentException> { Setup.run(devices = emptyList(), reconnectDelayMs = -1) }
