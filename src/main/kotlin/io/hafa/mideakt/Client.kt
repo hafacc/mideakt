@@ -14,12 +14,13 @@ import javax.net.SocketFactory
  * instance. It is [AutoCloseable], so prefer `use { }`. Protocol V3 uses a token/key
  * handshake; version-2 devices use an unauthenticated `0x5A5A` transport with no handshake.
  *
- * If opening a connection fails, it is tried up to `connectRetries` more times, waiting a
- * second first and twice as long before each later try, up to 30 seconds. If an open
- * connection drops, a call reconnects and sends again, up to `dropRetries` times, except as
- * noted on [toggleDisplay]. Each reconnect gets its own `connectRetries`.
- * Both are 1 by default, and an app that does its own retrying can set either to 0. A
- * timeout is thrown right away, never retried.
+ * If an open connection drops, a call reconnects and sends again once, except as noted on
+ * [toggleDisplay]. If opening a connection fails or times out, the call throws at once, and
+ * trying again is up to the app: wait 1 second first, then 2 seconds. Try again only after an
+ * [IOException], including a [SocketTimeoutException] but no other
+ * [InterruptedIOException][java.io.InterruptedIOException]. Trying again won't help after this
+ * library's [ProtocolException], such as [HandshakeRejectedException]. If it still fails, the
+ * device may have a new address, which [Discovery] can find.
  *
  * A new connection waits until `reconnectDelayMs` have passed since this process last closed
  * one to the same host and port, whichever client closed it. It is a second by default;
@@ -44,19 +45,15 @@ import javax.net.SocketFactory
  * }
  * ```
  */
-@Suppress("LongParameterList", "TooGenericExceptionCaught", "TooManyFunctions")
+@Suppress("TooGenericExceptionCaught", "TooManyFunctions")
 class MideaClient(
     credentials: DeviceCredentials,
     private val connectTimeoutMs: Int = DEFAULT_TIMEOUT_MS,
     private val readTimeoutMs: Int = DEFAULT_TIMEOUT_MS,
     private val socketFactory: SocketFactory = SocketFactory.getDefault(),
-    private val connectRetries: Int = 1,
-    private val dropRetries: Int = 1,
     private val reconnectDelayMs: Int = DEFAULT_RECONNECT_DELAY_MS,
 ) : AutoCloseable {
     init {
-        require(connectRetries >= 0) { "connectRetries must be at least 0, got $connectRetries" }
-        require(dropRetries >= 0) { "dropRetries must be at least 0, got $dropRetries" }
         requireReconnectDelay(reconnectDelayMs)
     }
 
@@ -79,9 +76,6 @@ class MideaClient(
     private val warmUpPollMs = 40L
     private val warmUpCeilingMs = 1200L
 
-    private val firstConnectWaitMs = 1000L
-    private val maxConnectWaitMs = 30_000L
-
     /** Closes the underlying connection; a later call reconnects automatically. */
     fun disconnect() {
         connection?.disconnect()
@@ -97,9 +91,15 @@ class MideaClient(
 
     /**
      * Toggles the LED display (beeping unless [beep] is false) and returns the
-     * resulting state. This is a relative toggle, so — unlike the other calls — a
-     * lost reply is not retried, since a retry would toggle it back. A failure to
-     * connect, before the toggle is sent, still is.
+     * resulting state. This is a relative toggle, so — unlike the other calls — it is
+     * never sent twice: a lost reply throws, since sending it again would toggle the
+     * display back. If the connection is found closed before the toggle is sent, the
+     * call still reconnects once, but one the device closed while idle usually isn't
+     * noticed until after, so the call throws.
+     *
+     * If the call throws, check [ACState.displayOn] with [refresh] before repeating it.
+     * The device can keep reporting the old value for a while after a toggle, so don't
+     * toggle again on the first reading; wait and check again.
      */
     fun toggleDisplay(beep: Boolean = true): ACState = withConnection(resend = false) {
         it.sendApplicationFrame(Command.toggleDisplay(beep))
@@ -111,10 +111,11 @@ class MideaClient(
      * current state, which is then sent. Returns the resulting state. Only the fields
      * you touch change; the rest carry over from the current state.
      *
-     * If the connection drops, the update is retried with the same values, so a
-     * relative change (such as raising the temperature by one) isn't applied twice. If
-     * the call throws, for example on a timeout, the device may still have applied the
-     * change, so call [refresh] before repeating a relative one.
+     * If the connection drops, the same values are sent again, so a relative change (such
+     * as raising the temperature by one) isn't applied twice. If the call throws, for
+     * example on a timeout, the device may still have applied the change, so call [refresh]
+     * before repeating a relative one. The device can keep reporting its old state for a
+     * while, so don't repeat it on the first reading; wait and check again.
      *
      * ```kotlin
      * client.update { set ->
@@ -136,28 +137,11 @@ class MideaClient(
         }
     }
 
-    /**
-     * Opens the connection unless one is already open. If that fails with an [IOException]
-     * other than a timeout, waits and tries again, up to [connectRetries] times. The wait
-     * starts at [firstConnectWaitMs] and doubles each time, up to [maxConnectWaitMs].
-     */
+    /** Opens the connection, in one attempt, unless one is already open. */
     private fun ensureConnected() {
         if (connection != null && System.currentTimeMillis() - authenticatedAt < sessionLifetimeMs) return
         disconnect()
-        var retriesLeft = connectRetries
-        var waitMs = firstConnectWaitMs
-        while (connection == null) {
-            try {
-                connection = openConnection()
-            } catch (e: SocketTimeoutException) {
-                throw e
-            } catch (e: IOException) {
-                if (retriesLeft == 0) throw e
-                retriesLeft--
-                Thread.sleep(waitMs)
-                waitMs = (waitMs * 2).coerceAtMost(maxConnectWaitMs)
-            }
-        }
+        connection = openConnection()
         authenticatedAt = System.currentTimeMillis()
     }
 
@@ -228,13 +212,13 @@ class MideaClient(
     }
 
     /**
-     * Runs [op] on an open connection. If the connection drops, reconnects and tries again,
-     * up to [dropRetries] times. A timeout is thrown immediately. With [resend] false, [op] is
-     * never run twice, but a drop before it starts is still retried.
+     * Runs [op] on an open connection. If the connection drops, reconnects and tries again
+     * once; if the reconnect fails, throws its error. A timeout is thrown immediately. With
+     * [resend] false, [op] is never run twice, but a drop before it starts still reconnects.
      */
     @Suppress("ThrowsCount")
     private fun <T> resendingAfterDrops(resend: Boolean, op: (MideaConnection) -> T): T {
-        var retriesLeft = dropRetries
+        var canReconnect = true
         while (true) {
             ensureConnected()
             var started = false
@@ -245,8 +229,8 @@ class MideaClient(
             } catch (e: SocketTimeoutException) {
                 throw e
             } catch (e: IOException) {
-                if (retriesLeft == 0 || (started && !resend)) throw e
-                retriesLeft--
+                if (!canReconnect || (started && !resend)) throw e
+                canReconnect = false
                 disconnect()
             }
         }

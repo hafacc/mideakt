@@ -142,6 +142,8 @@ object Setup {
      * pairs and returns the one the device accepts. A version-2 device needs no [session];
      * a version-3 device without one throws [AccountRequiredException].
      *
+     * A check that can't connect isn't retried, but calling this again is safe.
+     *
      * Otherwise it throws the error that best explains a failure, in this order:
      * - a local check error other than a rejection, such as a timeout or a refused connection;
      * - a cloud error from a fetch, [DeviceNotInAccountException] first;
