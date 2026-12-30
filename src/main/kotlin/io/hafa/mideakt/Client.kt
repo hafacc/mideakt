@@ -93,9 +93,8 @@ class MideaClient(
      * Toggles the LED display (beeping unless [beep] is false) and returns the
      * resulting state. This is a relative toggle, so — unlike the other calls — it is
      * never sent twice: a lost reply throws, since sending it again would toggle the
-     * display back. If the connection is found closed before the toggle is sent, the
-     * call still reconnects once, but one the device closed while idle usually isn't
-     * noticed until after, so the call throws.
+     * display back. If the device closed the connection before the toggle is sent, such
+     * as while idle, the call still reconnects once and then sends it.
      *
      * If the call throws, check [ACState.displayOn] with [refresh] before repeating it.
      * The device can keep reporting the old value for a while after a toggle, so don't
@@ -186,13 +185,20 @@ class MideaClient(
         }
     }
 
-    /** Consumes and discards any complete frames already buffered, so each op reads its own reply. */
+    /**
+     * Consumes and discards any frames already received, so each op reads its own reply.
+     * Throws an [IOException] if the device has closed the connection.
+     */
     private fun drainStaleFrames(connection: MideaConnection) {
-        while (connection.bytesAvailable() > 0) {
+        while (connection.hasUnreadBytes()) {
             try {
                 connection.readApplicationFrame()
-            } catch (_: Exception) {
+            } catch (_: SocketTimeoutException) {
                 return
+            } catch (e: IOException) {
+                throw e
+            } catch (_: Exception) {
+                // an invalid frame is discarded too
             }
         }
     }

@@ -1,18 +1,21 @@
 package io.hafa.mideakt
 
-import java.io.FilterInputStream
 import java.io.IOException
 import java.net.ConnectException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.SocketFactory
 import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 
 class ClientTest {
     /** Reads one command from a version-2 client, or null once it has disconnected. */
@@ -168,22 +171,57 @@ class ClientTest {
         assertEquals(1, factory.created)
     }
 
-    /** The display toggle reconnects when the connection fails before it is sent. */
+    /** The display toggle reconnects, and is sent once, when the device closed the connection while idle. */
     @Test
-    fun toggleReconnectsBeforeSending() {
-        val factory = object : CountingFactory() {
-            override fun openSocket(): Socket {
-                val isFirst = created == 1
-                return object : Socket() {
-                    override fun getInputStream() = object : FilterInputStream(super.getInputStream()) {
-                        override fun available(): Int = if (isFirst) throw IOException("dropped") else super.available()
-                    }
-                }
+    fun toggleReconnectsAfterIdleClose() {
+        val factory = CountingFactory()
+        val commands = CopyOnWriteArrayList<ByteArray>()
+        val closed = Semaphore(0)
+        val serveOne = { socket: Socket ->
+            readCommand(socket)?.let { command ->
+                commands += command
+                socket.getOutputStream().write(V2Packet.encode(1, stateResponse(0x46)))
+            }
+            socket.close()
+            closed.release()
+        }
+        withDevice(serve = serveOne) { port ->
+            MideaClient(localCredentials(port), socketFactory = factory, reconnectDelayMs = 0).use { client ->
+                client.refresh()
+                assertTrue(closed.tryAcquire(5, TimeUnit.SECONDS))
+                client.toggleDisplay()
             }
         }
-        val received = commandsReceived(factory) { client -> client.toggleDisplay() }
-        assertEquals(1, received)
+        // the last bytes are a message id and checksums
+        val sent = commands.map { it.copyOfRange(0, 12).toHexString() }
+        val expected = listOf(Command.getState(), Command.toggleDisplay(true))
+        assertEquals(expected.map { it.copyOfRange(0, 12).toHexString() }, sent)
         assertEquals(2, factory.created)
+    }
+
+    /** Frames left over from an earlier call, even invalid ones, aren't taken for the next call's reply. */
+    @Test
+    fun leftoverFramesAreDiscarded() {
+        val sent = Semaphore(0)
+        val serve = { socket: Socket ->
+            val output = socket.getOutputStream()
+            while (readCommand(socket) != null) {
+                val leftover = V2Packet.encode(1, stateResponse(0x47))
+                val invalid = leftover.copyOf().also { it[it.size - 1] = (it[it.size - 1] + 1).toByte() }
+                output.write(V2Packet.encode(1, stateResponse(0x46)) + invalid + leftover)
+                sent.release()
+            }
+        }
+        withDevice(serve = serve) { port ->
+            val factory = CountingFactory()
+            MideaClient(localCredentials(port), socketFactory = factory).use { client ->
+                repeat(3) {
+                    assertEquals(22.0, client.refresh().targetTemperature)
+                    assertTrue(sent.tryAcquire(5, TimeUnit.SECONDS))
+                }
+            }
+            assertEquals(1, factory.created)
+        }
     }
 
     private fun answerQueries(socket: Socket) {

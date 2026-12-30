@@ -1,9 +1,13 @@
 package io.hafa.mideakt
 
 import java.io.DataInputStream
+import java.io.EOFException
+import java.io.IOException
 import java.io.OutputStream
+import java.io.PushbackInputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import javax.net.SocketFactory
 import kotlin.random.Random
@@ -57,6 +61,7 @@ internal class MideaConnection(
 ) {
     private var socket: Socket? = null
     private var address: InetSocketAddress? = null
+    private var pushback: PushbackInputStream? = null
     private var input: DataInputStream? = null
     private var output: OutputStream? = null
     private var packetId = 0
@@ -70,14 +75,16 @@ internal class MideaConnection(
         socket = newSocket
         address = newAddress
         newSocket.soTimeout = readTimeoutMs
-        input = DataInputStream(newSocket.getInputStream())
+        val newPushback = PushbackInputStream(newSocket.getInputStream())
+        pushback = newPushback
+        input = DataInputStream(newPushback)
         output = newSocket.getOutputStream()
     }
 
     fun disconnect() {
         try { socket?.close() } catch (_: Exception) {}
         address?.let(LastClosed::record)
-        socket = null; address = null; input = null; output = null; localKey = null
+        socket = null; address = null; pushback = null; input = null; output = null; localKey = null
     }
 
     /** Runs the key handshake; throws [HandshakeRejectedException] when the pair is wrong for the device. */
@@ -110,6 +117,28 @@ internal class MideaConnection(
 
     /** Bytes already received and waiting to be read, without blocking. */
     fun bytesAvailable(): Int = input?.available() ?: 0
+
+    /**
+     * Whether a frame, or the start of one, is waiting to be read, blocking for about a
+     * millisecond if not. Throws an [IOException] if the device has closed the connection.
+     */
+    @Suppress("ThrowsCount")
+    fun hasUnreadBytes(): Boolean {
+        val openSocket = socket ?: throw ProtocolException("not connected")
+        val stream = pushback ?: throw ProtocolException("not connected")
+        val readTimeoutMs = openSocket.soTimeout
+        openSocket.soTimeout = 1
+        try {
+            val next = stream.read()
+            if (next < 0) throw EOFException("the device closed the connection")
+            stream.unread(next)
+            return true
+        } catch (_: SocketTimeoutException) {
+            return false
+        } finally {
+            openSocket.soTimeout = readTimeoutMs
+        }
+    }
 
     private fun nextPacketId(): Int {
         val id = packetId
