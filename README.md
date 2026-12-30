@@ -94,6 +94,15 @@ its own retrying can set either count to 0:
 val client = MideaClient(credentials, connectRetries = 0, dropRetries = 0)
 ```
 
+A new connection waits until a second has passed since this process last closed one to the
+same AC, which can take that long to accept another. One second is an unmeasured default.
+Raise it for an AC that takes longer, or pass 0 to never wait; `Setup.run` and
+`Setup.credentials` take it too:
+
+```kotlin
+val client = MideaClient(credentials, reconnectDelayMs = 2_000)
+```
+
 ### Manual setup
 
 `Setup.run` is the high-level path. To find devices that ignore broadcasts, discover
@@ -160,12 +169,21 @@ the device and lost only its reply. A retry therefore resends the state already
 worked out rather than running the change on the new state, which would apply a
 relative change twice.
 
+### Reconnect delay
+
+The AC takes one connection at a time and frees it some time after it closes, so a
+connection opened too soon can be refused, dropped or left unanswered. Any connection may
+closely follow an earlier one: a reconnect after a drop or an expired session, setup's
+second key, or a client the app just rebuilt. So the time of the last close is kept per
+host and port for the whole process, and every new connection waits out what remains of
+`reconnectDelayMs`. The wait comes before the connect timeout starts. A connection that
+never opened doesn't count as a close. Another process, such as a widget's if it runs
+separately, isn't covered.
+
 ### Retried connections
 
-The module frees its single connection slot lazily, so a connection opened within
-about a second of the last one closing can be refused or dropped. Any connection may
-closely follow an earlier one, so a failure to connect is retried after a one-second
-wait, which doubles for each later try. Dropped connections are counted separately
+The AC may still be busy with a connection this process didn't close, so a failure to
+connect is retried after a one-second wait, which doubles for each later try. Dropped connections are counted separately
 (`dropRetries`, not `connectRetries`), so a call that reconnects after a drop can still
 retry that reconnect. `toggleDisplay` is never sent twice, but it is retried while
 nothing has been sent. A timeout isn't retried: the device is present but slow, and
