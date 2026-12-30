@@ -1,13 +1,17 @@
 package io.hafa.mideakt
 
+import java.io.IOException
 import java.net.ConnectException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.net.Socket
 import kotlin.concurrent.thread
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class ConnectionTest {
@@ -111,6 +115,44 @@ class ConnectionTest {
             Thread.currentThread().interrupt()
             assertFailsWith<InterruptedException> { connection.connect() }
             assertEquals(0, factory.created)
+        }
+    }
+
+    /** Checking for unread bytes leaves them in place and keeps the read timeout, even if infinite. */
+    @Test
+    fun unreadBytesCheckLeavesNoTrace() {
+        for (readTimeoutMs in listOf(0, 4_000)) {
+            val serve = { socket: Socket ->
+                socket.getInputStream().read()
+                socket.getOutputStream().write(V2Packet.encode(1, stateResponse(0x46)))
+                socket.getInputStream().read(ByteArray(1024))
+                Unit
+            }
+            withDevice(serve = serve) { port ->
+                val factory = CountingFactory()
+                val connection = MideaConnection("127.0.0.1", port, 1, 2, factory)
+                connection.connect(readTimeoutMs = readTimeoutMs)
+                val socket = factory.lastSocket!!
+                assertFalse(connection.hasUnreadBytes())
+                assertEquals(readTimeoutMs, socket.soTimeout)
+                socket.getOutputStream().write(1)
+                while (!connection.hasUnreadBytes()) Thread.sleep(5)
+                assertTrue(connection.hasUnreadBytes())
+                assertEquals(readTimeoutMs, socket.soTimeout)
+                assertContentEquals(stateResponse(0x46), connection.readApplicationFrame())
+                connection.disconnect()
+            }
+        }
+    }
+
+    /** Checking for unread bytes throws once the device has closed the connection. */
+    @Test
+    fun unreadBytesCheckNoticesClose() {
+        withDevice(serve = {}) { port ->
+            val connection = MideaConnection("127.0.0.1", port, 1, 2)
+            connection.connect()
+            assertFailsWith<IOException> { while (true) { connection.hasUnreadBytes() } }
+            connection.disconnect()
         }
     }
 }

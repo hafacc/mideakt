@@ -122,9 +122,9 @@ fun refreshWithRetries(client: MideaClient): ACState {
 - An `update` that sets absolute values is safe to repeat. The change may have been applied
   even though the call threw, so call `refresh()` before repeating a relative one, such as
   `set.targetTemperature += 1`.
-- `toggleDisplay` is never sent twice, so it can throw when the AC has closed an idle
-  connection. If it throws, call `refresh()` and check `displayOn`
-  before toggling again.
+- `toggleDisplay` is never sent twice, though it still reconnects once if the AC closed the
+  connection before it was sent. If it throws, call `refresh()` and check
+  `displayOn` before toggling again.
 - The AC can keep reporting its old state for a while, so don't repeat a toggle or a relative
   `update` on the first reading; wait and check again.
 - If it still fails, the AC may have a new address. Run `Discovery.discover()`, find the
@@ -224,8 +224,10 @@ Opening a connection is tried once, because only the app knows how long it can w
 widget may have a few seconds, a background job minutes. An open connection that drops is
 different: devices close idle ones, so the client reconnects and sends again once. If that
 reconnect fails, its error is thrown. `toggleDisplay` is never sent twice, since a second
-toggle would undo the first. Setup follows the same rule: a key check that can't
-connect isn't retried, and the app can run setup again.
+toggle would undo the first. So each call first checks, with a read of about a millisecond,
+whether the AC has closed the connection: a toggle then reconnects before anything is
+sent. Setup follows the same rule: a key check that can't connect isn't retried, and the
+app can run setup again.
 
 ### Concurrency
 

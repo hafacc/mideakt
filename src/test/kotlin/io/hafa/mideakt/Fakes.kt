@@ -45,14 +45,14 @@ internal fun <T> withDevice(busyMs: Long = 0, serve: (Socket) -> Unit, block: (p
     }
 
 /** Makes sockets, failing the nth connection with the nth of [errors], if there is one. */
-internal open class CountingFactory(private vararg val errors: IOException?) : SocketFactory() {
+internal class CountingFactory(private vararg val errors: IOException?) : SocketFactory() {
     var created = 0
 
-    /** Makes a socket that isn't set to fail. */
-    protected open fun openSocket(): Socket = Socket()
+    /** The last socket made that wasn't set to fail. */
+    var lastSocket: Socket? = null
 
     override fun createSocket(): Socket {
-        val error = errors.getOrNull(created++) ?: return openSocket()
+        val error = errors.getOrNull(created++) ?: return Socket().also { lastSocket = it }
         return object : Socket() {
             override fun connect(endpoint: SocketAddress?, timeout: Int) = throw error
         }
