@@ -49,6 +49,11 @@ val dokkaJavadocJar by tasks.registering(Jar::class) {
     archiveClassifier.set("javadoc")
 }
 
+// JitPack's copy of this file names the compiled jar as the sources; without it, consumers use the POM.
+tasks.withType<GenerateModuleMetadata>().configureEach {
+    enabled = false
+}
+
 publishing {
     publications {
         create<MavenPublication>("maven") {
